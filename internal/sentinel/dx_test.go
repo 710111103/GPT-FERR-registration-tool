@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/dop251/goja"
 )
 
 // buildFixtureDX 把测试夹具里的指令数组重新编码成服务器下发的 dx 形态。
@@ -104,6 +106,29 @@ func TestRunDXProducesValidTrace(t *testing.T) {
 	}
 	if len(raw) < 400 {
 		t.Fatalf("t 解码后长度异常: %d", len(raw))
+	}
+}
+
+// TestDXEnvExposesDocumentLocation 锁住 document.location。
+// 真 sdk.js 的 [3] 槽位读 document.location，再取 .href 落进 trace；
+// 桩里没有这个属性时，真机会写出 "undefined"，与浏览器产出的 URL 直接对不上。
+func TestDXEnvExposesDocumentLocation(t *testing.T) {
+	vm := goja.New()
+	if err := vm.Set("__ENV", buildDXEnvMap(fixtureDXEnv())); err != nil {
+		t.Fatalf("注入 __ENV 失败: %v", err)
+	}
+	if err := vm.Set("__host", vm.NewObject()); err != nil {
+		t.Fatalf("注入 __host 失败: %v", err)
+	}
+	if _, err := vm.RunString(envJSSource); err != nil {
+		t.Fatalf("执行 env.js 失败: %v", err)
+	}
+	v, err := vm.RunString(`[document.location===location,document.location.href,document.defaultView===window].join("|")`)
+	if err != nil {
+		t.Fatalf("读取 location 失败: %v", err)
+	}
+	if got := v.String(); got != "true|https://chatgpt.com/|true" {
+		t.Fatalf("document.location 桩不对: %s", got)
 	}
 }
 

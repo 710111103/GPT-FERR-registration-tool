@@ -21,6 +21,12 @@ var sdkJSSource string
 //go:embed assets/env.js
 var envJSSource string
 
+//go:embed assets/perf-surface.json
+var perfSurfaceJSON []byte
+
+//go:embed assets/window-props.json
+var windowPropsJSON []byte
+
 // DXEnv 是执行 turnstile DX 程序所需的浏览器环境面。
 // 同一账号必须传入同一组值，否则 t 会随请求漂移。
 type DXEnv struct {
@@ -63,6 +69,9 @@ type DXEnv struct {
 	// Telemetry 覆盖默认的 window.__oai_so_* 会话遥测。nil 表示按种子自动生成。
 	Telemetry map[string]any
 
+	// PerfEntries 覆盖默认的 performance 条目回放；nil 表示用内置真机快照。
+	PerfEntries []map[string]any
+
 	// TraceSink 可选：捕获 btoa 前的明文轨迹，用于与真 SDK 对比调试。
 	TraceSink func(plain string)
 }
@@ -95,7 +104,49 @@ var (
 	sdkProgramOnce sync.Once
 	sdkProgram     *goja.Program
 	sdkProgramErr  error
+
+	perfSurfaceOnce sync.Once
+	perfSurface     []map[string]any
+
+	windowPropsOnce sync.Once
+	windowProps     []string
 )
+
+// defaultWindowProps 返回真 Chrome 的 window 构造器/函数名集合。
+// 缺了这批名字，DX 的表面采样会认为当前 JS 上下文是被裁剪过的。
+func defaultWindowProps() []string {
+	windowPropsOnce.Do(func() {
+		var names []string
+		if err := json.Unmarshal(windowPropsJSON, &names); err != nil {
+			return
+		}
+		windowProps = names
+	})
+	return windowProps
+}
+
+// defaultPerfEntries 解析内置的真机 performance 快照（导航 + 资源条目）。
+// DX 程序会数条目/看时序来判断页面是否加载充分，条目为空会让轨迹提前收尾。
+func defaultPerfEntries() []map[string]any {
+	perfSurfaceOnce.Do(func() {
+		var doc struct {
+			PerfEntries []map[string]any `json:"perfEntries"`
+		}
+		if err := json.Unmarshal(perfSurfaceJSON, &doc); err != nil {
+			perfSurface = nil
+			return
+		}
+		out := make([]map[string]any, 0, len(doc.PerfEntries))
+		for _, ent := range doc.PerfEntries {
+			if len(ent) == 0 {
+				continue
+			}
+			out = append(out, ent)
+		}
+		perfSurface = out
+	})
+	return perfSurface
+}
 
 // DecodeDX 把挑战里的 dx 还原成指令数组：
 // base64 解码后与 p 逐字节循环异或，再按 JSON 解析。
@@ -243,6 +294,15 @@ func RunDX(dx, key string, env DXEnv) (out string, err error) {
 
 // patchSDKForDX 在 sdk.js 的 IIFE 返回值上补出 Et/D/F 三个内部入口。
 func patchSDKForDX(src string) string {
+	// goja 的 TypeError 文案仍是老 V8 格式；真 Chrome 152 已改成
+	// "Cannot read properties of undefined (reading 'x')"。
+	// _t 是唯一的轨迹分块 XOR 入口，第一个参数就是明文块，
+	// 在这一层归一化可以同时覆盖 trace 与错误字段。
+	const xorAnchor = "function _t(t,n){"
+	if !strings.Contains(src, "__dxNorm") && strings.Contains(src, xorAnchor) {
+		src = strings.Replace(src, xorAnchor,
+			"function _t(t,n){return _t0(__dxNorm(\"\"+t),n)}function _t0(t,n){", 1)
+	}
 	const anchor = ",t.token=je,t}({});"
 	const patched = ",t.token=je,t.__Et=Et,t.__D=D,t.__F=F,t}({});"
 	if strings.Contains(src, patched) {
@@ -349,6 +409,10 @@ func buildDXEnvMap(env DXEnv) map[string]any {
 	if telemetry == nil {
 		telemetry = defaultDXTelemetry(env.Seed, perfNow, sw, sh)
 	}
+	perfEntries := env.PerfEntries
+	if perfEntries == nil {
+		perfEntries = defaultPerfEntries()
+	}
 	return map[string]any{
 		"seed":                env.Seed,
 		"userAgent":           ua,
@@ -377,6 +441,8 @@ func buildDXEnvMap(env DXEnv) map[string]any {
 		"scriptSrcs":          srcs,
 		"deviceId":            env.DeviceID,
 		"telemetry":           telemetry,
+		"perfEntries":         perfEntries,
+		"windowProps":         defaultWindowProps(),
 	}
 }
 
@@ -515,7 +581,7 @@ func dxEnvFromRequest(req Request) DXEnv {
 	if len(langs) == 0 {
 		langs = LanguagesFor(lang)
 	}
-	srcs := []string{scriptSrcSample(req)}
+	srcs := []string{sdkScriptURL(req)}
 	return DXEnv{
 		Seed:                seed,
 		UserAgent:           req.UserAgent,

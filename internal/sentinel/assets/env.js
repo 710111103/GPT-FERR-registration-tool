@@ -115,6 +115,12 @@
     }
     return bytes;
   }
+  function dxNormMsg(v) {
+    return String(v)
+      .replace(/Cannot read property '([^']*)' of (undefined|null)/g, "Cannot read properties of $2 (reading '$1')")
+      .replace(/Cannot set property '([^']*)' of (undefined|null)/g, "Cannot set properties of $2 (setting '$1')");
+  }
+  root.__dxNorm = dxNormMsg;
   root.btoa = b64encode;
   root.atob = b64decode;
   root.escape = esc;
@@ -223,17 +229,70 @@
   /* ---------- performance ---------- */
   var perfBase = Number(E.perfNow || 0) || 12.5;
   var perfTicks = 0;
+  /* 真机 Resource Timing 回放：条目数量/时序/体积决定 DX 判定页面加载是否充分。
+     数据来自 assets/perf-surface.json（真实 Chrome 快照），时序加亚毫秒抖动。 */
+  var perfEntries = [];
+  (function () {
+    var src = E.perfEntries;
+    if (!src || !src.length) return;
+    for (var i = 0; i < src.length; i++) {
+      var raw = src[i] || {}, ent = {};
+      for (var k in raw) { if (Object.prototype.hasOwnProperty.call(raw, k)) ent[k] = raw[k]; }
+      ent.startTime = Math.max(0, Number(ent.startTime) || 0);
+      if (ent.entryType === "navigation") {
+        ent.name = String(E.href || ent.name || "");
+        ent.startTime = 0;
+        if (!(Number(ent.duration) > 0)) ent.duration = 4607.7;
+      } else {
+        ent.startTime = ent.startTime + rnd() * 4;
+      }
+      if (!ent.nextHopProtocol) ent.nextHopProtocol = "h2";
+      perfEntries.push(ent);
+    }
+  })();
+  if (!perfEntries.length) {
+    perfEntries.push({
+      name: String(E.href || ""), entryType: "navigation", startTime: 0, duration: 4607.7,
+      initiatorType: "navigation", nextHopProtocol: "h2", transferSize: 14108,
+      encodedBodySize: 13808, decodedBodySize: 59548, responseStatus: 200
+    });
+  }
+  function perfPush(ent) { perfEntries.push(ent); }
   root.performance = {
     now: function () { perfTicks += 1; return perfBase + perfTicks * 0.031 + rnd() * 0.07; },
     timeOrigin: Number(E.timeOrigin || 0),
     memory: { jsHeapSizeLimit: Number(E.heapLimit || 4294705152), usedJSHeapSize: 18874368, totalJSHeapSize: 32505856 },
-    getEntriesByType: function () { return []; },
-    getEntriesByName: function () { return []; },
-    getEntries: function () { return []; },
-    mark: function () { return undefined; },
-    measure: function () { return undefined; },
+    getEntriesByType: function (type) {
+      var out = [], t = String(type);
+      for (var i = 0; i < perfEntries.length; i++) if (perfEntries[i].entryType === t) out.push(perfEntries[i]);
+      return out;
+    },
+    getEntriesByName: function (name) {
+      var out = [], n = String(name);
+      for (var i = 0; i < perfEntries.length; i++) if (perfEntries[i].name === n) out.push(perfEntries[i]);
+      return out;
+    },
+    getEntries: function () { return perfEntries.slice(); },
+    mark: function (name) { perfPush({ name: String(name), entryType: "mark", startTime: this.now(), duration: 0 }); },
+    measure: function (name) { perfPush({ name: String(name), entryType: "measure", startTime: this.now(), duration: 0 }); },
     clearMarks: function () {},
     clearMeasures: function () {}
+  };
+  root.PerformanceObserver = function PerformanceObserver(cb) {
+    this._cb = (typeof cb === "function") ? cb : function () {};
+    this._types = [];
+    this.observe = function (opts) {
+      var t = opts && opts.type ? String(opts.type) : "";
+      if (t) this._types.push(t);
+      return undefined;
+    };
+    this.disconnect = function () { this._types = []; };
+    this.takeRecords = function () { return []; };
+  };
+  root.PerformanceObserverEntryList = function PerformanceObserverEntryList() {
+    this.getEntries = function () { return []; };
+    this.getEntriesByType = function () { return []; };
+    this.getEntriesByName = function () { return []; };
   };
 
   /* ---------- DOM 元素桩 ---------- */
@@ -268,7 +327,7 @@
       querySelector: function () { return null; },
       getElementsByTagName: function () { return []; },
       getBoundingClientRect: function () {
-        return { x: 0, y: 0, left: 0, top: 0, width: Number(E.innerWidth || 1920), height: Number(E.innerHeight || 1080), right: Number(E.innerWidth || 1920), bottom: Number(E.innerHeight || 1080) };
+        return { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
       },
       getContext: function () { return null; },
       toDataURL: function () { return "data:,"; },
@@ -306,6 +365,9 @@
   root.WebGLRenderingContext = function WebGLRenderingContext() {};
   root.WebGL2RenderingContext = function WebGL2RenderingContext() {};
 
+  var href = String(E.href || "https://chatgpt.com/");
+  var host = String(E.host || "chatgpt.com");
+
   var docEl = makeEl("html");
   var body = makeEl("body");
   var head = makeEl("head");
@@ -314,6 +376,7 @@
   for (var sc = 0; sc < scriptSrcs.length; sc++) {
     var sn = makeEl("script");
     sn.src = scriptSrcs[sc];
+    sn.attrs.src = scriptSrcs[sc];
     scriptNodes.push(sn);
     head.appendChild(sn);
   }
@@ -346,12 +409,15 @@
     hidden: false,
     title: String(E.title || "ChatGPT"),
     referrer: "",
+    baseURI: href,
+    documentURI: href,
     URL: String(E.href || "https://chatgpt.com/"),
     domain: String(E.host || "chatgpt.com"),
     characterSet: "UTF-8",
     contentType: "text/html",
     compatMode: "CSS1Compat",
-    activeElement: body
+    activeElement: body,
+    currentScript: scriptNodes.length ? scriptNodes[0] : null
   };
 
   /* ---------- location / history ---------- */
@@ -372,20 +438,24 @@
     replace: function () {},
     reload: function () {}
   };
-  root.history = { length: Number(E.historyLength || 2), state: null, scrollRestoration: "auto", pushState: function () {}, replaceState: function () {}, back: function () {}, forward: function () {}, go: function () {} };
+  root.document.location = root.location;
+  root.document.defaultView = root;
+  root.history = { length: Number(E.historyLength || 1), state: null, scrollRestoration: "auto", pushState: function () {}, replaceState: function () {}, back: function () {}, forward: function () {}, go: function () {} };
 
   /* ---------- storage ---------- */
   function makeStorage(init) {
     var data = {};
     if (init) for (var k in init) if (Object.prototype.hasOwnProperty.call(init, k)) data[k] = String(init[k]);
-    return {
+    var st = {
+      length: 0,
+      key: function (i) { var ks = Object.keys(data); return i < ks.length ? ks[i] : null; },
       getItem: function (q) { return Object.prototype.hasOwnProperty.call(data, q) ? data[q] : null; },
       setItem: function (q, v) { data[q] = String(v); },
       removeItem: function (q) { delete data[q]; },
-      clear: function () { data = {}; },
-      key: function (i) { var ks = Object.keys(data); return i < ks.length ? ks[i] : null; },
-      get length() { return Object.keys(data).length; }
+      clear: function () { data = {}; }
     };
+    Object.defineProperty(st, "length", { get: function () { return Object.keys(data).length; }, enumerable: true, configurable: true });
+    return st;
   }
   root.localStorage = makeStorage(E.localStorage);
   root.sessionStorage = makeStorage(E.sessionStorage);
@@ -635,6 +705,36 @@
   /* ---------- 会话遥测键（DX 程序会读） ---------- */
   var telemetry = E.telemetry || {};
   for (var tk in telemetry) if (Object.prototype.hasOwnProperty.call(telemetry, tk)) root[tk] = telemetry[tk];
+
+  /* ---------- window 构造器 / 原生函数表面 ----------
+     真 Chrome 的 window 上有 700+ 个构造器。DX 的表面采样会枚举这些名字，
+     上下文被裁剪过时载荷会明显变薄。这里按真机名单补齐，保持 name/toString 像原生。 */
+  function makeNativeStub(name) {
+    var fn = function () { return {}; };
+    try { Object.defineProperty(fn, "name", { value: name }); } catch (e) {}
+    try {
+      Object.defineProperty(fn, "toString", {
+        value: function () { return "function " + name + "() { [native code] }"; }
+      });
+    } catch (e) {}
+    return fn;
+  }
+  (function () {
+    var props = E.windowProps;
+    if (!props || !props.length) return;
+    for (var i = 0; i < props.length; i++) {
+      var nm = String(props[i] || "");
+      if (!nm) continue;
+      if (typeof root[nm] !== "undefined") continue;
+      root[nm] = makeNativeStub(nm);
+    }
+    var fns = ["alert", "confirm", "prompt", "open", "close", "print", "stop", "focus", "blur",
+      "getSelection", "find", "scroll", "moveTo", "moveBy", "resizeTo", "resizeBy",
+      "structuredClone", "reportError", "createImageBitmap", "getComputedStyle", "matchMedia"];
+    for (var j = 0; j < fns.length; j++) {
+      if (typeof root[fns[j]] !== "function") root[fns[j]] = makeNativeStub(fns[j]);
+    }
+  })();
 
   /* ---------- console ---------- */
   root.console = root.console || {};

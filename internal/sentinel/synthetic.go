@@ -383,20 +383,32 @@ func (s *SyntheticSolver) Solve(ctx context.Context, req Request, ch Challenge, 
 	return string(b), nil
 }
 
-// scriptSrcSample 复刻 [5] script src 槽位：真 sdk.js 取当前脚本标签，
-// 同一账号在页面生命周期内稳定，不同账号落在不同 chunk 上。
-func scriptSrcSample(req Request) string {
-	build := sentinelBuildPath(req.BuildID)
-	pool := []string{
-		"https://chatgpt.com/_next/static/chunks/webpack.js",
-		"https://chatgpt.com/" + build + "/ssg.js",
-		"https://chatgpt.com/_next/static/chunks/main-app.js",
-		"https://chatgpt.com/_next/static/chunks/7611.js",
-		"https://chatgpt.com/" + build + "/sdk.js",
+// sdkBuildID 生成 12 位 SDK 构建号，形如 20260810913b。
+// 真页面的 sdk.js 走 /sentinel/<build>/sdk.js，build 段是发布日 + 短哈希；
+// 这里按账号种子派生，保证同一账号稳定、不同账号不同。
+func sdkBuildID(req Request) string {
+	seed := strings.TrimSpace(req.DeviceID)
+	if seed == "" {
+		seed = strings.TrimSpace(req.CanvasSeed)
 	}
-	sum := sha256.Sum256([]byte("script-src:" + req.DeviceID))
-	return pool[int(sum[0])%len(pool)]
+	if seed == "" {
+		seed = strings.TrimSpace(req.BuildID)
+	}
+	sum := sha256.Sum256([]byte("sdk-build:" + seed))
+	month := int(sum[0]%12) + 1
+	day := int(sum[1]%28) + 1
+	return fmt.Sprintf("2026%02d%02d%02x%02x", month, day, sum[2], sum[3])
 }
+
+// sdkScriptURL 是当前执行的 sdk.js 地址。真 sdk.js 的 [5] 槽位取
+// document.scripts 里第一个命中 "/sentinel/" 的 src；页面 build 段也来自它。
+func sdkScriptURL(req Request) string {
+	return "https://sentinel.openai.com/sentinel/" + sdkBuildID(req) + "/sdk.js"
+}
+
+// scriptSrcSample 复刻 [5] script src 槽位：真 sdk.js 取当前脚本标签，
+// 同一账号在页面生命周期内稳定，不同账号落在不同 build 上。
+func scriptSrcSample(req Request) string { return sdkScriptURL(req) }
 
 // turnstileProgram 只取 DX 程序本身，避免把 turnstile 的其它字段带进 trace。
 type turnstileProgram struct {
