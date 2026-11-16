@@ -7,9 +7,11 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"strings"
 	"time"
 
@@ -19,7 +21,6 @@ import (
 	"github.com/turb/gpt-register/internal/job"
 	"github.com/turb/gpt-register/internal/mail"
 	"github.com/turb/gpt-register/internal/mail/genericapi"
-	"github.com/turb/gpt-register/internal/manualotp"
 	"github.com/turb/gpt-register/internal/register"
 	"github.com/turb/gpt-register/internal/register/protocol"
 	"github.com/turb/gpt-register/internal/sentinel"
@@ -36,6 +37,12 @@ type Orchestrator struct {
 	Solver  sentinel.Solver
 	SMS     sms.Provider
 	Names   NameGenerator
+	// ProxyProbe is injectable for tests. Production uses a CONNECT tunnel to
+	// chatgpt.com:443, so checking a proxy does not make an application request.
+	ProxyProbe func(context.Context, string) error
+	// GeoLookup resolves the proxy's real egress location. Production uses the
+	// cached lookup in proxy_geo.go; tests can inject a deterministic result.
+	GeoLookup func(context.Context, string) (ProxyGeo, error)
 }
 
 // NameGenerator 生成显示名与生日。抽成接口便于测试固定值。
@@ -43,6 +50,8 @@ type NameGenerator interface {
 	DisplayName() string
 	Birthday() time.Time
 }
+
+const maxOTPEmailRounds = 2
 
 // DefaultNames 是最简实现：从内置词表随机。
 type DefaultNames struct{}
@@ -62,6 +71,29 @@ func (DefaultNames) Birthday() time.Time {
 	return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC)
 }
 
+func runRegistrationWithOTPEmailRounds(
+	ctx context.Context,
+	lg *job.Logger,
+	email string,
+	makeRequest func(round int) register.Request,
+	run func(context.Context, register.Request) (register.Result, error),
+) (register.Result, register.Request, error) {
+	var last register.Result
+	for round := 1; round <= maxOTPEmailRounds; round++ {
+		req := makeRequest(round)
+		res, err := run(ctx, req)
+		last = res
+		if err == nil || !errors.Is(err, job.ErrOTPNotReceived) || round == maxOTPEmailRounds {
+			return res, req, err
+		}
+		if ctx.Err() != nil {
+			return res, req, ctx.Err()
+		}
+		lg.Warnf("邮箱 %s 第 %d/%d 轮未收到验证码，继续使用同一邮箱自动重开", email, round, maxOTPEmailRounds)
+	}
+	return last, makeRequest(maxOTPEmailRounds), fmt.Errorf("%w: 邮箱 %s 已完成 %d 轮仍未取得验证码", job.ErrOTPNotReceived, email, maxOTPEmailRounds)
+}
+
 // Run 是 job.Runner 的实现：一次完整的注册任务。
 func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (job.Result, error) {
 	cfg := config.Current()
@@ -79,10 +111,33 @@ func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (
 		lg.Infof("无头路由：%s -> %s", driverMode, effective)
 	}
 
-	// 代理选择：任务指定代理 > 代理池 > 直连
-	proxy := o.pickProxy(cfg, lg)
+	// 代理选择：任务指定代理 > 健康代理池。正式注册必须使用代理，
+	// 即使 NO_PROXY=true 也必须失败，绝不能静默回退到本机公网 IP。
+	proxy := ""
 	if p, ok := j.Payload["proxy"].(string); ok && strings.TrimSpace(p) != "" {
 		proxy = config.NormalizeProxyURL(p)
+		if strings.TrimSpace(proxy) == "" {
+			return job.Result{}, &register.ProxyUnavailableError{
+				Proxy: strings.TrimSpace(p),
+				Err:   fmt.Errorf("任务指定的代理地址无效，正式注册禁止本地直连"),
+			}
+		}
+		if err := o.checkProxy(ctx, proxy); err != nil {
+			return job.Result{}, &register.ProxyUnavailableError{
+				Proxy: proxy,
+				Err:   fmt.Errorf("任务指定的代理预检失败: %w", err),
+			}
+		}
+	} else {
+		proxy, err = o.pickHealthyProxy(ctx, cfg, effective, proxyExclusionFingerprints(j.Payload), lg)
+		if err != nil {
+			return job.Result{}, err
+		}
+	}
+	if strings.TrimSpace(proxy) == "" {
+		return job.Result{}, &register.ProxyUnavailableError{
+			Err: fmt.Errorf("未选择到代理，正式注册禁止本地直连"),
+		}
 	}
 
 	// 断点续跑：payload 带 resume_account_id 时跳过取邮箱与建号阶段，
@@ -90,8 +145,45 @@ func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (
 	if rid, ok := payloadInt64(j.Payload["resume_account_id"]); ok && rid > 0 {
 		return o.runResume(ctx, j, cfg, driver, effective, rid, proxy, lg)
 	}
+
+	// 代理地区必须在取邮箱前确认；硬件画像要等拿到账号邮箱后再按账号种子生成。
+	// 代理实际出口可能和主机名或 country 参数完全不同，因此不能在各注册步骤里临时猜测。
+	proxyMetadata := map[string]any{}
+	var browserIdentity *register.BrowserIdentity
+	var protoDriver *protocol.Driver
+	var resolvedProfile protocol.BrowserProfile
 	if pd, ok := driver.(*protocol.Driver); ok {
-		logBrowserProfile(lg, pd.BrowserProfile(proxy))
+		protoDriver = pd
+		profile := pd.BrowserProfile(proxy)
+		resolution := o.resolveProxyIdentity(ctx, proxy, profile)
+		profile = resolution.Profile
+		resolvedProfile = profile
+		proxyMetadata = resolution.metadata(proxy)
+		switch resolution.Status {
+		case "resolved":
+			geo := resolution.Geo
+			lg.Infof("代理实际出口：IP=%s 国家=%s 地区=%s 城市=%s 时区=%s 来源=%s",
+				geo.IP, geo.Country, geo.Region, geo.City, geo.Timezone, geo.Source)
+		case "fallback":
+			geoError := register.RedactedProxyErrorText(proxy, resolution.LookupError)
+			lg.Warnf("代理实际出口地区查询失败，已使用%s兜底继续：语言=%s 时区=%s；原因=%s",
+				proxyGeoSourceLabel(resolution.Geo.Source), profile.Language, profile.Timezone, geoError)
+		case "unverified":
+			_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{Payload: proxyMetadata})
+			geoError := register.RedactedProxyErrorText(proxy, resolution.LookupError)
+			lg.Warnf("代理出口地区无法确认，已停止注册以避免浏览器画像漂移；原因=%s", geoError)
+			return job.Result{}, &register.ProxyUnavailableError{
+				Proxy: proxy,
+				Err: fmt.Errorf(
+					"代理出口地区无法确认且没有可信的 country/region 标记或 PROTOCOL_LOCALE/PROTOCOL_TIMEZONE 配置: %w",
+					resolution.LookupError,
+				),
+			}
+		case "failed":
+			_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{Payload: proxyMetadata})
+			return job.Result{}, fmt.Errorf("代理出口地区查询被中止: %w", resolution.LookupError)
+		}
+		_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{Payload: proxyMetadata})
 	}
 
 	lg.Infof("任务 #%d 开始：驱动=%s 邮箱来源=%s", j.ID, effective, j.EmailSource)
@@ -120,87 +212,113 @@ func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (
 	}()
 	lg.Infof("已领取邮箱：%s（来源 %s）", box.Email, box.Source)
 
-	// 3. 组织注册请求，注入 OTP 回调
-	req := register.Request{
-		Email:    box.Email,
-		Name:     o.Names.DisplayName(),
-		Birthday: o.Names.Birthday(),
-		Proxy:    proxy,
-		OTP: func(ctx context.Context, email string) (string, error) {
-			lg.Infof("等待邮箱验证码：%s", email)
-			// 同步 OTPSent 阶段入库，看板即时展示
-			otpSentStage := domain.Stage{Flow: "registration", OTPSent: true}
-			_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{
-				Email: &box.Email,
-				Stage: &otpSentStage,
-			})
-			start := time.Now()
-			maxWait := time.Duration(cfg.OTPMaxWaitSec) * time.Second
-			poll := time.Duration(cfg.OTPPollSec) * time.Second
-			if provider != nil {
-				res, err := mail.WaitCodeWithRetry(ctx, provider, box, start, maxWait, poll,
-					func(elapsed, maxWait time.Duration, lastErr error) {
-						if lastErr != nil {
-							lg.Infof("正在等待验证码 (已等 %s/%s，取信返回: %v)...", elapsed.Round(time.Second), maxWait, lastErr)
-						} else {
-							lg.Infof("正在等待验证码 (已等 %s/%s，等待新邮件送达)...", elapsed.Round(time.Second), maxWait)
-						}
-					})
-				if err == nil && strings.TrimSpace(res.Code) != "" {
-					lg.Infof("已取到验证码（来源 %s，耗时 %s）", res.Source, time.Since(start).Round(time.Second))
-					return res.Code, nil
-				}
-				// auth:error 是取码源当前返回的断路标记，可能是偶发（该 id 暂时失效），
-				// 不是"这一轮还没收到码"。终止本任务换新邮箱，但把该邮箱放回池内供后续重试。
-				var mailAuthErr *genericapi.AuthError
-				if errors.As(err, &mailAuthErr) {
-					if provider != nil {
-						_ = provider.Release(context.Background(), box, "failed")
-					}
-					msg := fmt.Sprintf("邮箱 %s 收信链路断路（取码源返回 auth:error，status=%s），已终止本任务并换新邮箱重开（该邮箱已放回池内可重试）", box.Email, mailAuthErr.Status)
-					lg.Errorf("%s", msg)
-					failedStage := domain.Stage{Flow: "registration", OTPSent: true}
-					_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{
-						Email: &box.Email,
-						Stage: &failedStage,
-						Payload: map[string]any{
-							"mail_auth_error":     true,
-							"mail_auth_error_at":  time.Now().Format("2006-01-02 15:04:05"),
-							"manual_otp_required": false,
-						},
-					})
-					succeeded = true // 防止 defer 再按 failed 重复释放
-					return "", fmt.Errorf("%s", msg)
-				}
-				lg.Warnf("自动取码失败（%v），切换为 WebUI 手动验证码输入", err)
-			} else {
-				lg.Infof("来源 %s 未注册 provider，走 WebUI 手动验证码输入", box.Source)
-			}
-			// 手动通道：置 manual_otp_required，前端任务行会出现验证码输入框。
-			_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{
-				Email: &box.Email,
-				Payload: map[string]any{
-					"manual_otp_required": true,
-					"manual_otp_email":    box.Email,
-					"manual_otp_since":    time.Now().Format(time.RFC3339),
-				},
-			})
-			lg.Infof("请打开邮箱 %s，在 WebUI 任务行提交 4-8 位验证码（最多等 %s）", box.Email, maxWait)
-			code, werr := manualotp.Wait(ctx, box.Email, j.ID, maxWait)
-			_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{
-				Payload: map[string]any{"manual_otp_required": false},
-			})
-			if werr != nil {
-				return "", werr
-			}
-			lg.Infof("已收到手动验证码（耗时 %s）", time.Since(start).Round(time.Second))
-			return code, nil
-		},
+	// 每个账号在注册开始前从邮箱派生独立种子，成组选择屏幕/DPR/CPU/内存/GPU。
+	// 同一邮箱的两轮 OTP 重试、后续登录、刷新 AT 和查活都复用同一份画像。
+	if protoDriver != nil {
+		// 新账号只在这里随机一次，并立即把整套画像写入任务 payload。
+		// 进程重启或同任务重试时从 payload 恢复同一个 seed，绝不重新随机；
+		// Canvas/Audio 共用由主 seed 派生的账号级噪声种子。
+		profile, err := loadOrCreateJobBrowserProfile(j.Payload, resolvedProfile, proxy, nil)
+		if err != nil {
+			return job.Result{}, err
+		}
+		identity := profile.RegisterIdentity()
+		browserIdentity = &identity
+		profile.StoreTo(proxyMetadata)
+		logBrowserProfile(lg, profile)
+		_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{Payload: proxyMetadata})
 	}
 
-	// 4. 执行驱动
+	// 3. 组织注册请求，注入 OTP 回调。
+	// 同一邮箱必须完成两轮完整注册尝试；只有第二轮仍未收到验证码，才将该邮箱
+	// 标记失败并交给调度层更换新邮箱。
+	makeRequest := func(round int) register.Request {
+		// 新一轮的开始不能继承上一轮“未收码”的释放原因。只有本轮再次失败时，
+		// OTP 回调才会重新把释放原因设为 otp_timeout。
+		releaseReason = "failed"
+		// 邮件通常在协议提交邮箱后、OTP 回调执行前到达。取码起点必须落在
+		// 本轮注册开始时；若直到回调才取 time.Now()，先到的邮件会被当成旧码过滤。
+		attemptStarted := time.Now()
+		if round > 1 {
+			// json_patch 用 null 删除旧诊断字段，避免第二轮成功后看板仍显示
+			// 第一轮取码失败的提示。失败原因本身由 releaseReason 独立控制。
+			_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{Payload: map[string]any{
+				"otp_auto_failed_at": nil,
+				"mail_auth_error":    nil,
+				"mail_auth_error_at": nil,
+			}})
+		}
+		return register.Request{
+			Email:           box.Email,
+			Name:            o.Names.DisplayName(),
+			Birthday:        o.Names.Birthday(),
+			Proxy:           proxy,
+			BrowserIdentity: browserIdentity,
+			OTP: func(ctx context.Context, email string) (string, error) {
+				lg.Infof("等待邮箱验证码：%s", email)
+				// 同步 OTPSent 阶段入库，看板即时展示
+				otpSentStage := domain.Stage{Flow: "registration", OTPSent: true}
+				_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{
+					Email: &box.Email,
+					Stage: &otpSentStage,
+					Payload: map[string]any{
+						"otp_email_round":      round,
+						"otp_email_max_rounds": maxOTPEmailRounds,
+					},
+				})
+				start := time.Now()
+				maxWait := time.Duration(cfg.OTPMaxWaitSec) * time.Second
+				poll := time.Duration(cfg.OTPPollSec) * time.Second
+				if provider != nil {
+					res, err := mail.WaitCodeWithRetry(ctx, provider, box, attemptStarted, maxWait, poll,
+						func(elapsed, maxWait time.Duration, lastErr error) {
+							if lastErr != nil {
+								lg.Infof("正在等待验证码 (已等 %s/%s，取信返回: %v)...", elapsed.Round(time.Second), maxWait, lastErr)
+							} else {
+								lg.Infof("正在等待验证码 (已等 %s/%s，等待新邮件送达)...", elapsed.Round(time.Second), maxWait)
+							}
+						})
+					if err == nil && strings.TrimSpace(res.Code) != "" {
+						lg.Infof("已取到验证码（来源 %s，耗时 %s）", res.Source, time.Since(start).Round(time.Second))
+						return res.Code, nil
+					}
+					// auth:error 是取码源当前返回的断路标记，可能是偶发（该 id 暂时失效），
+					// 不是"这一轮还没收到码"。仍按邮箱轮次规则重开；两轮都失败后才换邮箱。
+					var mailAuthErr *genericapi.AuthError
+					if errors.As(err, &mailAuthErr) {
+						releaseReason = "otp_timeout"
+						msg := fmt.Sprintf("邮箱 %s 第 %d/%d 轮收信链路断路（取码源返回 auth:error，status=%s）", box.Email, round, maxOTPEmailRounds, mailAuthErr.Status)
+						lg.Errorf("%s", msg)
+						failedStage := domain.Stage{Flow: "registration", OTPSent: true}
+						_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{
+							Email: &box.Email,
+							Stage: &failedStage,
+							Payload: map[string]any{
+								"mail_auth_error":    true,
+								"mail_auth_error_at": time.Now().Format("2006-01-02 15:04:05"),
+							},
+						})
+						return "", fmt.Errorf("%w: %s", job.ErrOTPNotReceived, msg)
+					}
+					lg.Warnf("邮箱 %s 第 %d/%d 轮自动取码失败（%v）", box.Email, round, maxOTPEmailRounds, err)
+				} else {
+					lg.Warnf("来源 %s 未注册自动取码 provider（第 %d/%d 轮）", box.Source, round, maxOTPEmailRounds)
+				}
+				releaseReason = "otp_timeout"
+				_ = o.Store.UpdateJob(ctx, j.ID, store.JobUpdate{
+					Email: &box.Email,
+					Payload: map[string]any{
+						"otp_auto_failed_at": time.Now().Format(time.RFC3339),
+					},
+				})
+				return "", fmt.Errorf("%w: 邮箱 %s 第 %d/%d 轮在 %s 内未取得自动验证码", job.ErrOTPNotReceived, box.Email, round, maxOTPEmailRounds, maxWait)
+			},
+		}
+	}
+
+	// 4. 执行驱动。验证码未到时仅重开同一邮箱，不立即消耗邮箱池。
 	started := time.Now()
-	res, err := driver.Register(ctx, req)
+	res, req, err := runRegistrationWithOTPEmailRounds(ctx, lg, box.Email, makeRequest, driver.Register)
 	elapsed := time.Since(started).Round(time.Second)
 	if err != nil {
 		if isOTPRejected(err) {
@@ -211,7 +329,8 @@ func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (
 			// 自动尝试使用已保存的密码与 TOTP 执行一次静默登录刷新获取 AT。
 			lg.Infof("注册已在 OpenAI 完成，会话提取异常，正在尝试重新登录获取 AT: %s", res.Email)
 			if protoDriver, ok := driver.(*protocol.Driver); ok {
-				image := browserProfileFromAccount(res.Extra, protoDriver, proxy)
+				image := browserProfileFromAccount(res.Extra, protoDriver, proxy, res.Email)
+				storeBrowserProfile(res.Extra, image)
 				at, st, lerr := protoDriver.LoginWithPasswordUsingProfileLogged(ctx, res.Email, res.Password, res.TOTPSecret, extraDeviceID(res.Extra), proxy, image, nil)
 				if lerr == nil && at != "" {
 					res.AccessToken = at
@@ -271,10 +390,24 @@ func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (
 			did = extraDeviceID(res.Extra)
 		}
 		if did == "" {
-			did = sentinel.DeviceIDFromSeed(sentinel.FingerprintSeed(res.Email))
+			seed := protocol.BrowserProfileFromPayload(res.Extra).Seed
+			if seed == "" && browserIdentity != nil {
+				seed = strings.TrimSpace(browserIdentity.Seed)
+			}
+			switch {
+			case seed != "":
+				did = sentinel.DeviceIDFromSeed(seed)
+			case strings.TrimSpace(res.Email) != "":
+				did = sentinel.DeviceIDFromSeed(sentinel.FingerprintSeed(res.Email))
+			default:
+				did = sentinel.DeviceID()
+			}
 		}
 		acc.Payload["device_id"] = did
 		for k, v := range res.Extra {
+			acc.Payload[k] = v
+		}
+		for k, v := range proxyMetadata {
 			acc.Payload[k] = v
 		}
 		var insErr error
@@ -307,7 +440,7 @@ func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (
 	// 5. 可选自动执行 Codex OAuth 授权
 	if cfg.EnableCodexAuto && res.Email != "" {
 		lg.Infof("[Codex] 开始自动执行 Codex 授权: %s", res.Email)
-		cres, cerr := codex.RunCodexOAuth(ctx, o.Store, res.Email, req.Proxy, o.SMS, req.OTP)
+		cres, cerr := codex.RunCodexOAuth(ctx, o.Store, res.Email, proxy, o.SMS, req.OTP)
 		if cerr != nil {
 			lg.Warnf("[Codex] 授权失败: %v", cerr)
 		} else {
@@ -321,6 +454,7 @@ func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (
 			Email:  res.Email,
 			Status: "registered",
 			Payload: map[string]any{
+				"status":                        "registered",
 				"access_token":                  res.AccessToken,
 				"session_token":                 res.SessionToken,
 				"totp_secret":                   res.TOTPSecret,
@@ -335,6 +469,9 @@ func (o *Orchestrator) Run(ctx context.Context, j *domain.Job, lg *job.Logger) (
 			},
 		}
 		for k, v := range res.Extra {
+			acc.Payload[k] = v
+		}
+		for k, v := range proxyMetadata {
 			acc.Payload[k] = v
 		}
 		var insErr error
@@ -434,19 +571,126 @@ func contains(list []string, item string) bool {
 	return false
 }
 
-// pickProxy 从代理池随机取一个；池空则用 PROTOCOL_PROXY。
-func (o *Orchestrator) pickProxy(cfg *config.Config, lg *job.Logger) string {
+// pickHealthyProxy checks up to three proxies in parallel and returns the first
+// proxy whose authenticated CONNECT tunnel to ChatGPT succeeds. Once returned,
+// the same proxy is pinned for the complete registration flow.
+func (o *Orchestrator) pickHealthyProxy(ctx context.Context, cfg *config.Config, driverMode string, excluded map[string]bool, lg *job.Logger) (string, error) {
 	if cfg.NoProxy {
-		return ""
-	}
-	if len(cfg.ProxyPool) == 0 {
-		if cfg.ProtocolProxy != "" {
-			return config.NormalizeProxyURL(cfg.ProtocolProxy)
+		return "", &register.ProxyUnavailableError{
+			Err: fmt.Errorf("NO_PROXY=true 与正式注册强制代理策略冲突；请关闭 NO_PROXY 并配置 PROXY_POOL 或 PROTOCOL_PROXY"),
 		}
-		lg.Warnf("代理池为空，将直连（成功率会显著下降）")
-		return ""
 	}
-	return config.NormalizeProxyURL(cfg.ProxyPool[randMod(len(cfg.ProxyPool))])
+	var candidates []string
+	configured := 0
+	if len(cfg.ProxyPool) > 0 {
+		candidates = make([]string, 0, len(cfg.ProxyPool))
+		for _, raw := range cfg.ProxyPool {
+			if p := config.NormalizeProxyURL(raw); p != "" {
+				configured++
+				if excluded[register.ProxyFingerprint(p)] {
+					continue
+				}
+				candidates = append(candidates, p)
+			}
+		}
+	} else {
+		if cfg.ProtocolProxy != "" {
+			configured = 1
+			if p := config.NormalizeProxyURL(cfg.ProtocolProxy); p != "" && !excluded[register.ProxyFingerprint(p)] {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		if configured > 0 {
+			return "", fmt.Errorf("没有可更换的备用代理（已排除刚才失败的线路）")
+		}
+		return "", &register.ProxyUnavailableError{
+			Err: fmt.Errorf("%s 注册必须使用代理，但 PROXY_POOL / PROTOCOL_PROXY 为空", driverMode),
+		}
+	}
+
+	if len(candidates) > 3 {
+		start := randMod(len(candidates))
+		picked := make([]string, 0, 3)
+		for i := 0; i < 3; i++ {
+			picked = append(picked, candidates[(start+i)%len(candidates)])
+		}
+		candidates = picked
+	}
+
+	type probeResult struct {
+		proxy string
+		err   error
+	}
+	results := make(chan probeResult, len(candidates))
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for _, candidate := range candidates {
+		candidate := candidate
+		go func() {
+			results <- probeResult{proxy: candidate, err: o.checkProxy(probeCtx, candidate)}
+		}()
+	}
+	var failures []string
+	failedProxy := ""
+	for range candidates {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case result := <-results:
+			if result.err == nil {
+				cancel()
+				lg.Infof("代理预检通过：%s", safeProxyLabel(result.proxy))
+				return result.proxy, nil
+			}
+			if failedProxy == "" {
+				failedProxy = result.proxy
+			}
+			failures = append(failures, safeProxyLabel(result.proxy)+": "+register.RedactedProxyErrorText(result.proxy, result.err))
+		}
+	}
+	return "", &register.ProxyUnavailableError{
+		Proxy: failedProxy,
+		Err:   fmt.Errorf("未找到可用代理（已检查 %d 个）: %s", len(candidates), strings.Join(failures, "；")),
+	}
+}
+
+func proxyGeoSourceLabel(source string) string {
+	switch source {
+	case "proxy_marker":
+		return "代理声明地区"
+	case "config_profile":
+		return "配置画像"
+	default:
+		return "默认画像"
+	}
+}
+
+func proxyExclusionFingerprints(payload map[string]any) map[string]bool {
+	out := make(map[string]bool)
+	raw, _ := payload["proxy_retry_excluded"].(string)
+	for _, part := range strings.Split(raw, ",") {
+		if fingerprint := strings.TrimSpace(part); fingerprint != "" {
+			out[fingerprint] = true
+		}
+	}
+	return out
+}
+
+func (o *Orchestrator) checkProxy(ctx context.Context, proxyURL string) error {
+	if strings.TrimSpace(proxyURL) == "" {
+		return fmt.Errorf("代理地址为空，正式注册禁止本地直连")
+	}
+	probe := o.ProxyProbe
+	if probe == nil {
+		probe = probeProxyRoute
+	}
+	return probe(ctx, proxyURL)
+}
+
+func safeProxyLabel(raw string) string {
+	return register.RedactedProxyLabel(raw)
 }
 
 // Validate 在启动时校验配置与依赖是否自洽，提前暴露常见问题。
@@ -465,8 +709,11 @@ func Validate(cfg *config.Config, drivers *register.Registry, mails *mail.Regist
 			}
 		}
 	}
-	if cfg.RegistrationDriver == "protocol" && !cfg.NoProxy && len(cfg.ProxyPool) == 0 && cfg.ProtocolProxy == "" {
-		problems = append(problems, "协议驱动建议配置 PROXY_POOL 或 PROTOCOL_PROXY，否则会直连")
+	if len(cfg.ProxyPool) == 0 && strings.TrimSpace(cfg.ProtocolProxy) == "" {
+		problems = append(problems, "未配置 PROXY_POOL 或 PROTOCOL_PROXY，正式注册将因强制代理策略而失败")
+	}
+	if cfg.NoProxy {
+		problems = append(problems, "NO_PROXY=true 与正式注册强制代理策略冲突；未显式指定代理的注册任务会被拒绝")
 	}
 	if cfg.SentinelSolver == "sdk_js" {
 		if err := sentinel.NewNode(cfg.NodeBin, cfg.SentinelRunnerPath).Available(); err != nil {
@@ -476,6 +723,21 @@ func Validate(cfg *config.Config, drivers *register.Registry, mails *mail.Regist
 	return problems
 }
 
+// randomIndex 返回 [0,n) 的独立均匀随机数。
+// 不能再用 time.Now().UnixNano()/1000 % n：连续两次调用落在同一微秒时
+// 得到的余数完全相同，等于把「随机」退化成常量。
+func randomIndex(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		return int(time.Now().UnixNano() / 1000 % int64(n))
+	}
+	return int(v.Int64())
+}
+
+// randMod 保留给内部批次编号等非安全用途。
 func randMod(n int) int {
 	if n <= 0 {
 		return 0
@@ -536,40 +798,71 @@ func payloadStr(p map[string]any, key string) string {
 	return ""
 }
 
+// loadOrCreateJobBrowserProfile 恢复任务级画像；只有没有 seed 的新任务才随机一次。
+// 已写入任务 payload 的 seed 和硬件字段优先，保证注册重试/进程重启后身份不漂移。
+func loadOrCreateJobBrowserProfile(
+	payload map[string]any,
+	resolved protocol.BrowserProfile,
+	proxy string,
+	generateSeed func() (string, error),
+) (protocol.BrowserProfile, error) {
+	stored := protocol.BrowserProfileFromPayload(payload)
+	if seed := strings.TrimSpace(stored.Seed); seed != "" {
+		// 半残任务只补地区上下文，硬件继续由原 seed 稳定派生，不能换一套设备。
+		if stored.Language == "" {
+			stored.Language = resolved.Language
+		}
+		if stored.Timezone == "" {
+			stored.Timezone = resolved.Timezone
+		}
+		if stored.TLSProfile == "" && stored.ChromeMajor == "" && stored.UserAgent == "" {
+			stored.TLSProfile = resolved.TLSProfile
+			stored.ChromeMajor = resolved.ChromeMajor
+			stored.UserAgent = resolved.UserAgent
+		}
+		return stored.CompleteWithSeed(proxy, seed), nil
+	}
+
+	if generateSeed == nil {
+		generateSeed = sentinel.RandomFingerprintSeed
+	}
+	seed, err := generateSeed()
+	if err != nil {
+		return protocol.BrowserProfile{}, err
+	}
+	seed = strings.TrimSpace(seed)
+	if seed == "" {
+		return protocol.BrowserProfile{}, fmt.Errorf("随机浏览器画像种子为空")
+	}
+	return resolved.Personalize(seed), nil
+}
+
 // browserProfileFromAccount 恢复账号注册时的浏览器画像。
 // 旧账号缺少部分字段时，才用当前配置与代理地区补全；已有字段绝不覆盖。
-func browserProfileFromAccount(payload map[string]any, pd *protocol.Driver, proxy string) protocol.BrowserProfile {
-	image := protocol.BrowserProfile{
-		TLSProfile:  payloadStr(payload, "browser_tls_profile"),
-		ChromeMajor: payloadStr(payload, "browser_chrome_major"),
-		UserAgent:   payloadStr(payload, "browser_user_agent"),
-		Language:    payloadStr(payload, "browser_language"),
-		Timezone:    payloadStr(payload, "browser_timezone"),
-		Screen:      payloadStr(payload, "browser_screen"),
+// 这里只保留邮箱确定性兜底，供尚未经过启动迁移的历史账号使用。
+func browserProfileFromAccount(payload map[string]any, pd *protocol.Driver, proxy, email string) protocol.BrowserProfile {
+	image := protocol.BrowserProfileFromPayload(payload)
+	seed := image.Seed
+	if seed == "" && strings.TrimSpace(email) != "" {
+		seed = sentinel.FingerprintSeed(email)
 	}
-	if image == (protocol.BrowserProfile{}) && pd != nil {
-		return pd.BrowserProfile(proxy)
+	if image == (protocol.BrowserProfile{}) && pd != nil && seed != "" {
+		return pd.BrowserProfileForSeed(proxy, seed)
 	}
-	return image.Complete(proxy)
+	return image.CompleteWithSeed(proxy, seed)
 }
 
 func storeBrowserProfile(payload map[string]any, image protocol.BrowserProfile) {
-	if payload == nil {
-		return
-	}
-	payload["browser_tls_profile"] = image.TLSProfile
-	payload["browser_chrome_major"] = image.ChromeMajor
-	payload["browser_user_agent"] = image.UserAgent
-	payload["browser_language"] = image.Language
-	payload["browser_timezone"] = image.Timezone
-	payload["browser_screen"] = image.Screen
+	image.StoreTo(payload)
 }
 
 func logBrowserProfile(lg *job.Logger, image protocol.BrowserProfile) {
 	if lg == nil {
 		return
 	}
-	lg.Infof("环境画像：TLS=%s UA=Chrome/%s 语言=%s 时区=%s 屏幕=%s", image.TLSProfile, image.ChromeMajor, image.Language, image.Timezone, image.Screen)
+	lg.Infof("环境画像：TLS=%s UA=Chrome/%s 语言=%s 时区=%s 屏幕=%s DPR=%.2f CPU=%d 内存=%dGB GPU=%s",
+		image.TLSProfile, image.ChromeMajor, image.Language, image.Timezone, image.Screen,
+		image.DevicePixelRatio, image.HardwareConcurrency, image.DeviceMemory, image.WebGLRenderer)
 }
 
 // runResume 断点续跑：跳过取邮箱与建号阶段，用账号已确认的注册密码续跑后半程。
@@ -634,7 +927,13 @@ func (o *Orchestrator) runResume(ctx context.Context, j *domain.Job, cfg *config
 
 	deviceID := payloadStr(acc.Payload, "device_id")
 	totpSecret := payloadStr(acc.Payload, "totp_secret")
-	image := browserProfileFromAccount(acc.Payload, protoDriver, proxy)
+	image := browserProfileFromAccount(acc.Payload, protoDriver, proxy, email)
+	storeBrowserProfile(acc.Payload, image)
+	profileValues := map[string]any{}
+	storeBrowserProfile(profileValues, image)
+	if err := o.Store.UpdateAccountPayload(ctx, accountID, profileValues); err != nil {
+		lg.Warnf("持久化账号浏览器画像失败: %v", err)
+	}
 	logBrowserProfile(lg, image)
 
 	started := time.Now()

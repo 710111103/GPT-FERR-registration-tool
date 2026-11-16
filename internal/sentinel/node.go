@@ -53,17 +53,30 @@ func (s *NodeSolver) Available() error {
 
 // nodeReq 是传给 runner 的 JSON 结构。
 type nodeReq struct {
-	Action    string   `json:"action"` // requirements | solve
-	Flow      string   `json:"flow"`
-	UserAgent string   `json:"user_agent"`
-	Language  string   `json:"language"`
-	Languages []string `json:"languages,omitempty"`
-	Timezone  string   `json:"timezone"`
-	Screen    string   `json:"screen"`
-	DeviceID  string   `json:"device_id"`
-	BuildID   string   `json:"build_id"`
-	Challenge any      `json:"challenge,omitempty"`
-	P         string   `json:"p,omitempty"`
+	Action              string   `json:"action"` // requirements | solve
+	Flow                string   `json:"flow"`
+	UserAgent           string   `json:"user_agent"`
+	ChromeMajor         string   `json:"chrome_major,omitempty"`
+	Language            string   `json:"language"`
+	Languages           []string `json:"languages,omitempty"`
+	Timezone            string   `json:"timezone"`
+	Screen              string   `json:"screen"`
+	DeviceID            string   `json:"device_id"`
+	BuildID             string   `json:"build_id"`
+	Platform            string   `json:"platform,omitempty"`
+	PlatformVersion     string   `json:"platform_version,omitempty"`
+	Architecture        string   `json:"architecture,omitempty"`
+	Bitness             string   `json:"bitness,omitempty"`
+	HardwareConcurrency int      `json:"hardware_concurrency,omitempty"`
+	DeviceMemory        int      `json:"device_memory,omitempty"`
+	DevicePixelRatio    float64  `json:"device_pixel_ratio,omitempty"`
+	JSHeapSizeLimit     int64    `json:"js_heap_size_limit,omitempty"`
+	WebGLVendor         string   `json:"webgl_vendor,omitempty"`
+	WebGLRenderer       string   `json:"webgl_renderer,omitempty"`
+	CanvasSeed          string   `json:"canvas_seed,omitempty"`
+	AudioSeed           string   `json:"audio_seed,omitempty"`
+	Challenge           any      `json:"challenge,omitempty"`
+	P                   string   `json:"p,omitempty"`
 }
 
 type nodeResp struct {
@@ -107,33 +120,41 @@ func (s *NodeSolver) run(ctx context.Context, req nodeReq) (string, error) {
 }
 
 func (s *NodeSolver) Requirements(ctx context.Context, req Request) (string, error) {
-	return s.run(ctx, nodeReq{
-		Action:    "requirements",
-		Flow:      req.Flow,
-		UserAgent: req.UserAgent,
-		Language:  req.Language,
-		Languages: req.Languages,
-		Timezone:  req.Timezone,
-		Screen:    req.Screen,
-		DeviceID:  req.DeviceID,
-		BuildID:   req.BuildID,
-	})
+	return s.run(ctx, nodeReqFromRequest("requirements", req))
 }
 
 func (s *NodeSolver) Solve(ctx context.Context, req Request, ch Challenge, p string) (string, error) {
-	return s.run(ctx, nodeReq{
-		Action:    "solve",
-		Flow:      req.Flow,
-		UserAgent: req.UserAgent,
-		Language:  req.Language,
-		Languages: req.Languages,
-		Timezone:  req.Timezone,
-		Screen:    req.Screen,
-		DeviceID:  req.DeviceID,
-		BuildID:   req.BuildID,
-		Challenge: ch,
-		P:         p,
-	})
+	payload := nodeReqFromRequest("solve", req)
+	payload.Challenge = ch
+	payload.P = p
+	return s.run(ctx, payload)
+}
+
+func nodeReqFromRequest(action string, req Request) nodeReq {
+	return nodeReq{
+		Action:              action,
+		Flow:                req.Flow,
+		UserAgent:           req.UserAgent,
+		ChromeMajor:         req.ChromeMajor,
+		Language:            req.Language,
+		Languages:           req.Languages,
+		Timezone:            req.Timezone,
+		Screen:              req.Screen,
+		DeviceID:            req.DeviceID,
+		BuildID:             req.BuildID,
+		Platform:            req.Platform,
+		PlatformVersion:     req.PlatformVersion,
+		Architecture:        req.Architecture,
+		Bitness:             req.Bitness,
+		HardwareConcurrency: req.HardwareConcurrency,
+		DeviceMemory:        req.DeviceMemory,
+		DevicePixelRatio:    req.DevicePixelRatio,
+		JSHeapSizeLimit:     req.JSHeapSizeLimit,
+		WebGLVendor:         req.WebGLVendor,
+		WebGLRenderer:       req.WebGLRenderer,
+		CanvasSeed:          req.CanvasSeed,
+		AudioSeed:           req.AudioSeed,
+	}
 }
 
 func truncate(s string, n int) string {
