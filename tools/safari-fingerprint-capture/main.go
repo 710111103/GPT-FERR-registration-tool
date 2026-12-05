@@ -436,6 +436,7 @@ const fingerprintPage = `<!doctype html>
     put('navigatorOwnKeys', ownKeys(navigator));
     put('navigatorPrototypeKeys', ownKeys(Object.getPrototypeOf(navigator)));
     put('windowKeys', ownKeys(window).slice(0, 1500));
+    put('windowEnumerableKeys', Object.keys(window));
     put('screen', {
       width: screen.width, height: screen.height,
       availWidth: screen.availWidth, availHeight: screen.availHeight,
