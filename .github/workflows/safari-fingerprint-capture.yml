@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 25
     env:
       OUT: tools/safari-fingerprint-capture/out
-      CERT_DIR: ${{ runner.temp }}/safari-fingerprint-certs
+      CERT_DIR: ${{ github.workspace }}/.safari-fingerprint-certs
 
     steps:
       - name: Checkout
