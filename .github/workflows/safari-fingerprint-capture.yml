@@ -1,0 +1,146 @@
+name: Safari Fingerprint Capture
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner image (macos-26 should provide the newest Safari)
+        required: true
+        default: macos-26
+        type: choice
+        options:
+          - macos-26
+          - macos-15
+          - macos-latest
+  push:
+    paths:
+      - .github/workflows/safari-fingerprint-capture.yml
+      - tools/safari-fingerprint-capture/**
+      - tools/safari-fingerprint-compare/**
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
+    timeout-minutes: 25
+    env:
+      OUT: tools/safari-fingerprint-capture/out
+      CERT_DIR: ${{ runner.temp }}/safari-fingerprint-certs
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Record macOS and Safari versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          sw_vers | tee "$OUT/macos-version.txt"
+          /usr/libexec/PlistBuddy \
+            -c 'Print :CFBundleShortVersionString' \
+            /Applications/Safari.app/Contents/Info.plist \
+            | tee "$OUT/safari-version.txt"
+
+      - name: Build local capture server
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -o "$RUNNER_TEMP/safari-fingerprint-capture" \
+            ./tools/safari-fingerprint-capture
+
+      - name: Create and trust local TLS certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$CERT_DIR"
+          "$RUNNER_TEMP/safari-fingerprint-capture" \
+            -generate-only \
+            -dir "$OUT" \
+            -cert "$CERT_DIR/cert.pem" \
+            -key "$CERT_DIR/key.pem"
+          if ! sudo security add-trusted-cert -d -r trustRoot \
+            -k /Library/Keychains/System.keychain \
+            "$CERT_DIR/cert.pem"; then
+            security add-trusted-cert -r trustRoot \
+              -k "$HOME/Library/Keychains/login.keychain-db" \
+              "$CERT_DIR/cert.pem" || \
+              echo "WARNING: could not install the local certificate"
+          fi
+
+      - name: Enable Safari automation
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo safaridriver --enable
+          defaults write com.apple.Safari IncludeDevelopMenu -bool true || true
+          defaults write com.apple.Safari AllowJavaScriptFromAppleEvents -bool true || true
+          defaults write com.apple.Safari ShowFullURLInSmartSearchField -bool true || true
+          killall Safari 2>/dev/null || true
+
+      - name: Start fingerprint servers
+        shell: bash
+        run: |
+          set -euo pipefail
+          nohup "$RUNNER_TEMP/safari-fingerprint-capture" \
+            -dir "$OUT" \
+            -cert "$CERT_DIR/cert.pem" \
+            -key "$CERT_DIR/key.pem" \
+            > "$OUT/server.log" 2>&1 &
+          echo $! > "$OUT/server.pid"
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$OUT/server.log"
+          exit 1
+
+      - name: Capture Safari fingerprint
+        shell: bash
+        run: |
+          python3 tools/safari-fingerprint-capture/capture.py --out "$OUT"
+
+      - name: Compare with Go Safari profile
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          HELLO="$(ls -1 "$OUT"/hello-*.bin 2>/dev/null | head -n 1 || true)"
+          if [ -z "$HELLO" ]; then
+            echo "No Safari ClientHello capture found"
+            exit 1
+          fi
+          go run ./tools/safari-fingerprint-compare \
+            -capture "$HELLO" \
+            -profile safari_26_3 \
+            -out "$OUT/clienthello-compare.json" \
+            | tee "$OUT/clienthello-compare.txt"
+
+      - name: Stop capture processes
+        if: always()
+        shell: bash
+        run: |
+          if [ -f "$OUT/server.pid" ]; then
+            kill "$(cat "$OUT/server.pid")" 2>/dev/null || true
+          fi
+          pkill -f safari-fingerprint-capture 2>/dev/null || true
+          pkill -f safaridriver 2>/dev/null || true
+
+      - name: Upload fingerprint artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safari-fingerprint-${{ github.run_id }}
+          path: tools/safari-fingerprint-capture/out
+          if-no-files-found: warn
+          retention-days: 14
