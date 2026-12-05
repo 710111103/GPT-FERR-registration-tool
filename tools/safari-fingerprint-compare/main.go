@@ -150,7 +150,7 @@ func captureProfileHello(profileName string) ([]byte, error) {
 	}
 	defer ln.Close()
 
-	if profileName != "safari_26_3" {
+	if profileName != "safari_26_3" && profileName != "safari_27_2" {
 		return nil, fmt.Errorf("unsupported reference profile %q", profileName)
 	}
 	client, err := tlsclient.NewHttpClient(

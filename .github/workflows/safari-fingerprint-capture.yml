@@ -17,6 +17,7 @@ on:
       - .github/workflows/safari-fingerprint-capture.yml
       - tools/safari-fingerprint-capture/**
       - tools/safari-fingerprint-compare/**
+      - tools/safari-peet-compare/**
 
 permissions:
   contents: read
@@ -122,9 +123,25 @@ jobs:
           fi
           go run ./tools/safari-fingerprint-compare \
             -capture "$HELLO" \
-            -profile safari_26_3 \
+            -profile safari_27_2 \
             -out "$OUT/clienthello-compare.json" \
             | tee "$OUT/clienthello-compare.txt"
+
+      - name: Compare TLS and HTTP/2 peet report
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "$OUT/tls-peet.json" ]; then
+            echo "No tls.peet.ws report found"
+            exit 1
+          fi
+          go run ./tools/safari-peet-compare \
+            -priority \
+            -safari "$OUT/tls-peet.json" \
+            -reference-out "$OUT/reference-tls-peet.json" \
+            -out "$OUT/peet-compare.json"
 
       - name: Stop capture processes
         if: always()

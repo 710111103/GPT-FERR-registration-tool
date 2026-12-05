@@ -26,7 +26,11 @@ calibrating the Safari 26.3 profile.
 - `tls-peet.json`: the normalized TLS/JA3/JA4/HTTP2 report from
   `https://tls.peet.ws/api/all`, opened in the same Safari session.
 - `clienthello-compare.json`: field-by-field diff between the real Safari
-  ClientHello and the local `safari_26_3` Go profile.
+  ClientHello and the local `safari_27_2` Go profile.
+- `peet-compare.json`: JA3/JA4/peetprint, HTTP/2 settings, pseudo-header order
+  and request-header comparison against the local Go profile.
+- `fetch-h2-requests.jsonl`: headers sent by Safari for a real cross-origin
+  HTTP/2 `fetch()` request.
 - `http-requests.jsonl`: headers received by the local capture page.
 - `safari-screenshot.png`: Safari page screenshot from WebDriver.
 - `capture-summary.json`: WebDriver result and fallback diagnostics.
