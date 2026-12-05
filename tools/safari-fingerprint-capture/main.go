@@ -553,6 +553,20 @@ const fingerprintPage = `<!doctype html>
     };
 
     try {
+      const peet = await withTimeout(
+        fetch('https://tls.peet.ws/api/all', {cache: 'no-store', credentials: 'omit'}),
+        10000,
+        'peet fetch'
+      );
+      out.peetFetchStatus = peet.status;
+      if (peet.ok) {
+        out.peetFetch = await withTimeout(peet.json(), 5000, 'peet json');
+      }
+    } catch (e) {
+      out.peetFetchError = String(e);
+    }
+
+    try {
       await postCapture('full');
       document.title = 'capture-complete';
     } catch (e) {
