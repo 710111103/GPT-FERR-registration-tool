@@ -23,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/http2"
 )
 
 type captureState struct {
@@ -35,6 +37,7 @@ type captureState struct {
 func main() {
 	tlsAddr := flag.String("tls-addr", "127.0.0.1:8443", "TLS ClientHello capture address")
 	httpAddr := flag.String("http-addr", "127.0.0.1:8787", "HTTP fingerprint page address")
+	h2Addr := flag.String("h2-addr", "127.0.0.1:8444", "local HTTP/2 fetch capture address")
 	outDir := flag.String("dir", "tools/safari-fingerprint-capture/out", "output directory")
 	certFile := flag.String("cert", "tools/safari-fingerprint-capture/out/certs/cert.pem", "TLS certificate")
 	keyFile := flag.String("key", "tools/safari-fingerprint-capture/out/certs/key.pem", "TLS private key")
@@ -67,7 +70,12 @@ func main() {
 			log.Fatalf("HTTP capture server: %v", err)
 		}
 	}()
-	log.Printf("fingerprint capture ready: http=%s tls=%s out=%s", *httpAddr, *tlsAddr, *outDir)
+	go func() {
+		if err := state.serveH2(*h2Addr); err != nil {
+			log.Fatalf("HTTP/2 capture server: %v", err)
+		}
+	}()
+	log.Printf("fingerprint capture ready: http=%s tls=%s h2=%s out=%s", *httpAddr, *tlsAddr, *h2Addr, *outDir)
 	select {}
 }
 
@@ -189,13 +197,59 @@ func (s *captureState) serveHTTP(addr string) error {
 	mux.HandleFunc("/capture/js", s.handleJSCapture)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           s.logRequests(mux),
+		Handler:           s.logRequestsTo("http-requests.jsonl", mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	return srv.ListenAndServe()
 }
 
-func (s *captureState) logRequests(next http.Handler) http.Handler {
+func (s *captureState) serveH2(addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	tlsLn := tls.NewListener(ln, &tls.Config{
+		Certificates: []tls.Certificate{s.cert},
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"h2", "http/1.1"},
+	})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fetch", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "*")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		headers := make(map[string]string, len(r.Header))
+		for key := range r.Header {
+			headers[key] = r.Header.Get(key)
+		}
+		s.writeJSON("fetch-h2-response.json", map[string]any{
+			"http_version": r.Proto,
+			"headers":      headers,
+			"remote":       r.RemoteAddr,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":           true,
+			"http_version": r.Proto,
+			"headers":      headers,
+		})
+	})
+	srv := &http.Server{
+		Handler:           s.logRequestsTo("fetch-h2-requests.jsonl", mux),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
+		return err
+	}
+	return srv.Serve(tlsLn)
+}
+
+func (s *captureState) logRequestsTo(filename string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers := make(map[string][]string, len(r.Header))
 		for key, values := range r.Header {
@@ -211,7 +265,7 @@ func (s *captureState) logRequests(next http.Handler) http.Handler {
 		}
 		raw, _ := json.Marshal(entry)
 		s.mu.Lock()
-		f, err := os.OpenFile(filepath.Join(s.dir, "http-requests.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := os.OpenFile(filepath.Join(s.dir, filename), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err == nil {
 			_, _ = f.Write(append(raw, '\n'))
 			_ = f.Close()
@@ -551,6 +605,18 @@ const fingerprintPage = `<!doctype html>
       chromeObject: 'chrome' in window,
       safariObject: 'safari' in window
     };
+
+    try {
+      const localFetch = await withTimeout(
+        fetch('https://127.0.0.1:8444/fetch', {cache: 'no-store', credentials: 'omit'}),
+        10000,
+        'local h2 fetch'
+      );
+      out.localFetchStatus = localFetch.status;
+      out.localFetchBody = await withTimeout(localFetch.text(), 5000, 'local h2 body');
+    } catch (e) {
+      out.localFetchError = String(e);
+    }
 
     try {
       const peet = await withTimeout(
